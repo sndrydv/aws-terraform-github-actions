@@ -1,0 +1,183 @@
+name: Terraform AWS Infrastructure
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "**.tf"
+      - "**.tfvars"
+      - ".github/workflows/terraform.yml"
+      - "modules/**"
+      - ".terraform.lock.hcl"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  TF_IN_AUTOMATION: true
+  TF_INPUT: false
+
+jobs:
+
+  terraform-plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    outputs:
+      plan_created: ${{ steps.plan_status.outputs.created }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::274394226791:role/GitHubActionsTerraformRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.11.4
+
+      - name: Terraform Format
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init
+        run: terraform init -input=false
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        run: terraform plan -input=false -out=tfplan
+
+      - name: Display Terraform Plan
+        run: terraform show -no-color tfplan
+
+      - name: Mark plan as created
+        id: plan_status
+        run: echo "created=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Terraform Plan Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan
+          path: tfplan
+          retention-days: 1
+
+  terraform-apply:
+    name: Terraform Apply
+    runs-on: ubuntu-latest
+    needs: terraform-plan
+
+    environment:
+      name: terraform-apply
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::274394226791:role/GitHubActionsTerraformRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.11.4
+
+      - name: Terraform Init
+        run: terraform init -input=false
+
+      - name: Download Terraform Plan Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: terraform-plan
+          path: .
+
+      - name: Terraform Apply Approved Plan
+        run: terraform apply -input=false -auto-approve tfplan
+
+      - name: Terraform Outputs
+        run: terraform output
+
+      - name: Validate AWS Resources
+        run: |
+          set -e
+
+          INSTANCE_ID=$(terraform output -raw ec2_instance_id)
+          ELASTIC_IP=$(terraform output -raw elastic_ip)
+          APP_URL=$(terraform output -raw application_url)
+          BUCKET_NAME=$(terraform output -raw s3_bucket_name)
+          IAM_ROLE=$(terraform output -raw iam_role_name)
+          SG_ID=$(terraform output -raw security_group_id)
+
+          echo "EC2 Instance ID: $INSTANCE_ID"
+          echo "Elastic IP: $ELASTIC_IP"
+          echo "Application URL: $APP_URL"
+          echo "S3 Bucket: $BUCKET_NAME"
+          echo "IAM Role: $IAM_ROLE"
+          echo "Security Group: $SG_ID"
+
+          echo "Checking EC2 instance..."
+          aws ec2 describe-instances \
+            --instance-ids "$INSTANCE_ID" \
+            --query 'Reservations[0].Instances[0].State.Name' \
+            --output text
+
+          echo "Waiting for EC2 instance status..."
+          aws ec2 wait instance-status-ok \
+            --instance-ids "$INSTANCE_ID"
+
+          echo "Checking Elastic IP..."
+          aws ec2 describe-addresses \
+            --public-ips "$ELASTIC_IP"
+
+          echo "Checking S3 bucket..."
+          aws s3api head-bucket \
+            --bucket "$BUCKET_NAME"
+
+          echo "Checking IAM role..."
+          aws iam get-role \
+            --role-name "$IAM_ROLE"
+
+          echo "Checking Security Group..."
+          aws ec2 describe-security-groups \
+            --group-ids "$SG_ID"
+
+          echo "Checking Nginx web server..."
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent --show-error "$APP_URL" \
+              -o /tmp/landing-page.html; then
+              break
+            fi
+
+            echo "Web server not ready yet. Attempt $attempt/60"
+            sleep 10
+          done
+
+          grep -q "AWS Terraform Project 03" \
+            /tmp/landing-page.html
+
+          echo "Web application validation successful!"
+          echo "Application URL: $APP_URL"
