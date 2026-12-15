@@ -44,6 +44,7 @@ jobs:
         with:
           role-to-assume: arn:aws:iam::274394226791:role/GitHubActionsTerraformRole
           aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GitHubActions-Terraform-Plan
 
       - name: Verify AWS identity
         run: aws sts get-caller-identity
@@ -100,6 +101,7 @@ jobs:
         with:
           role-to-assume: arn:aws:iam::274394226791:role/GitHubActionsTerraformRole
           aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GitHubActions-Terraform-Apply
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
